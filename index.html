@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Aplikasi Ekstrakurikuler Online</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Inter Font -->
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f7f7;
+        }
+        .scroll-container {
+            max-height: 70vh;
+            overflow-y: auto;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="app" class="min-h-screen flex flex-col items-center p-4 sm:p-8">
+        <!-- Konten akan dimuat di sini oleh JavaScript -->
+        <div class="text-center mt-20">
+            <svg class="animate-spin h-8 w-8 text-indigo-500 mx-auto" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+            </svg>
+            <p class="text-gray-600 mt-2">Memuat aplikasi...</p>
+        </div>
+    </div>
+
+    <!-- Firebase Imports -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, updateDoc, deleteDoc, onSnapshot, collection, query, where, addDoc, getDocs, getDoc, runTransaction, arrayUnion, arrayRemove, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global Variables
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'ekskul-app-default';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        // --- FIREBASE INITIALIZATION & AUTH ---
+        let app, db, auth, userId = null;
+        let isAuthReady = false;
+
+        const initializeFirebase = async () => {
+            try {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                setLogLevel('error'); // Set log level
+
+                // Authentication using custom token or anonymously
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                // Listen for Auth State Changes
+                onAuthStateChanged(auth, (user) => {
+                    userId = user ? user.uid : crypto.randomUUID();
+                    isAuthReady = true;
+                    console.log("Firebase Auth Ready. User ID:", userId);
+                    renderApp(); // Rerender application after auth is ready
+                });
+            } catch (error) {
+                console.error("Error initializing Firebase:", error);
+                document.getElementById('app').innerHTML = `<div class="text-center mt-20 text-red-600">Gagal menginisialisasi Firebase. Cek konsol untuk detail.</div>`;
+            }
+        };
+
+        // --- GLOBAL STATE AND RENDERER ---
+        const state = {
+            view: 'login', // 'login', 'siswa', 'pembina', 'admin'
+            userName: '',
+            userRole: '', // 'siswa', 'pembina', 'admin'
+            activities: [],
+            enrollments: [],
+            enrollmentMap: {} // {activityId: [enrollmentDocs]}
+        };
+
+        // --- FIREBASE PATHS (Public Data) ---
+        const getExtracurricularsRef = () => collection(db, `artifacts/${appId}/public/data/extracurriculars`);
+        const getEnrollmentsRef = () => collection(db, `artifacts/${appId}/public/data/enrollments`);
+        const getExtracurricularDoc = (id) => doc(db, `artifacts/${appId}/public/data/extracurriculars`, id);
+
+        // --- DATA MANAGEMENT FUNCTIONS ---
+
+        const initialActivities = [
+            { name: "Futsal", schedule: "Senin & Rabu, 16:00", supervisor: "Bapak Budi", description: "Olahraga bola kaki mini." },
+            { name: "Basket", schedule: "Selasa & Kamis, 16:00", supervisor: "Ibu Ani", description: "Olahraga bola tangan beregu." },
+            { name: "Voli", schedule: "Jumat, 16:00", supervisor: "Bapak Candra", description: "Olahraga bola voli." },
+            { name: "Tari", schedule: "Sabtu, 10:00", supervisor: "Ibu Dewi", description: "Seni pertunjukan tari tradisional dan modern." },
+            { name: "Pramuka", schedule: "Jumat, 14:00", supervisor: "Bapak Eko", description: "Gerakan kepanduan." },
+            { name: "Silat", schedule: "Rabu, 15:00", supervisor: "Bapak Fajar", description: "Seni bela diri tradisional Indonesia." },
+            { name: "Handball", schedule: "Kamis, 15:00", supervisor: "Ibu Gita", description: "Olahraga bola tangan." }
+        ];
+
+        const setupInitialData = async () => {
+            const q = query(getExtracurricularsRef());
+            const snapshot = await getDocs(q);
+            if (snapshot.empty) {
+                console.log("Adding initial extracurricular data...");
+                for (const activity of initialActivities) {
+                    await addDoc(getExtracurricularsRef(), activity);
+                }
+            }
+        };
+
+        const subscribeToData = () => {
+            if (!isAuthReady) return;
+
+            // 1. Subscribe to Activities
+            const qActivities = query(getExtracurricularsRef());
+            onSnapshot(qActivities, (snapshot) => {
+                state.activities = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+                console.log("Activities updated:", state.activities.length);
+                renderApp();
+            }, (error) => console.error("Error fetching activities:", error));
+
+            // 2. Subscribe to Enrollments
+            const qEnrollments = query(getEnrollmentsRef());
+            onSnapshot(qEnrollments, (snapshot) => {
+                state.enrollments = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+                // Group enrollments by activity ID for easy lookup
+                state.enrollmentMap = state.enrollments.reduce((acc, enrollment) => {
+                    const activityId = enrollment.activityId;
+                    if (!acc[activityId]) acc[activityId] = [];
+                    acc[activityId].push(enrollment);
+                    return acc;
+                }, {});
+                console.log("Enrollments updated:", state.enrollments.length);
+                renderApp();
+            }, (error) => console.error("Error fetching enrollments:", error));
+        };
+
+        // --- AUTHENTICATION HANDLERS ---
+
+        const handleLogin = (name, role, password) => {
+            const correctPassword = {
+                'siswa': '1212',
+                'pembina': '1111',
+                'admin': '1111'
+            }[role];
+
+            if (password === correctPassword) {
+                state.userName = name;
+                state.userRole = role;
+                state.view = role;
+                // Optional: Store name in session/local storage if needed, but for this context, state is enough
+                document.getElementById('message').textContent = `Selamat datang, ${name}! Anda masuk sebagai ${role}.`;
+                document.getElementById('message').className = 'text-green-600 text-sm mt-2';
+                renderApp();
+            } else {
+                document.getElementById('message').textContent = 'Kata Sandi Salah atau Pilihan Peran tidak Valid!';
+                document.getElementById('message').className = 'text-red-600 text-sm mt-2';
+            }
+        };
+
+        const handleLogout = () => {
+            state.view = 'login';
+            state.userName = '';
+            state.userRole = '';
+            renderApp();
+        };
+
+        // --- SISWA (STUDENT) ACTIONS ---
+
+        const toggleEnrollment = async (activityId, activityName) => {
+            if (!userId || !state.userName) {
+                alertModal("Kesalahan", "Autentikasi belum siap atau nama pengguna hilang.");
+                return;
+            }
+
+            const isEnrolled = state.enrollments.some(e => e.userId === userId && e.activityId === activityId);
+
+            try {
+                if (isEnrolled) {
+                    // Unenroll
+                    const enrollmentDoc = state.enrollments.find(e => e.userId === userId && e.activityId === activityId);
+                    if (enrollmentDoc) {
+                        await deleteDoc(doc(db, `artifacts/${appId}/public/data/enrollments`, enrollmentDoc.id));
+                        alertModal("Berhasil", `Berhasil membatalkan pendaftaran dari ${activityName}.`);
+                    }
+                } else {
+                    // Enroll
+                    await addDoc(getEnrollmentsRef(), {
+                        activityId,
+                        activityName,
+                        userId,
+                        userName: state.userName,
+                        enrolledAt: serverTimestamp()
+                    });
+                    alertModal("Berhasil", `Berhasil mendaftar ke ${activityName}!`);
+                }
+            } catch (error) {
+                console.error("Error toggling enrollment:", error);
+                alertModal("Kesalahan", "Terjadi kesalahan saat memperbarui pendaftaran.");
+            }
+        };
+
+        // --- ADMIN ACTIONS ---
+
+        const handleAddActivity = async (event) => {
+            event.preventDefault();
+            const form = event.target;
+            const name = form.name.value;
+            const schedule = form.schedule.value;
+            const supervisor = form.supervisor.value;
+            const description = form.description.value;
+
+            if (!name || !schedule || !supervisor) {
+                alertModal("Perhatian", "Semua kolom wajib diisi.");
+                return;
+            }
+
+            try {
+                await addDoc(getExtracurricularsRef(), { name, schedule, supervisor, description });
+                form.reset();
+                alertModal("Berhasil", `Kegiatan ${name} berhasil ditambahkan!`);
+            } catch (error) {
+                console.error("Error adding activity:", error);
+                alertModal("Kesalahan", "Gagal menambahkan kegiatan.");
+            }
+        };
+
+        // Diperbarui untuk menggunakan confirmModal()
+        const handleDeleteActivity = (activityId, activityName) => {
+            confirmModal(
+                "Konfirmasi Hapus Kegiatan",
+                `Yakin ingin menghapus kegiatan ${activityName} beserta semua pendaftarannya? Aksi ini tidak dapat dibatalkan.`,
+                async () => {
+                    // Logika penghapusan yang sebenarnya
+                    try {
+                        // 1. Hapus semua pendaftaran terkait
+                        const q = query(getEnrollmentsRef(), where("activityId", "==", activityId));
+                        const snapshot = await getDocs(q);
+                        const deletePromises = snapshot.docs.map(d => deleteDoc(d.ref));
+                        await Promise.all(deletePromises);
+
+                        // 2. Hapus kegiatan itu sendiri
+                        await deleteDoc(getExtracurricularDoc(activityId));
+
+                        alertModal("Berhasil", `Kegiatan ${activityName} dan semua pendaftarannya telah dihapus.`);
+                    } catch (error) {
+                        console.error("Error deleting activity:", error);
+                        alertModal("Kesalahan", "Gagal menghapus kegiatan.");
+                    }
+                }
+            );
+        };
+
+        // --- NEW ADMIN EDIT FEATURE ---
+
+        const handleEditActivity = async (activityId, currentData) => {
+            // Show a custom modal for editing
+            let modal = document.getElementById('edit-modal');
+            if (!modal) {
+                modal = document.createElement('div');
+                modal.id = 'edit-modal';
+                modal.className = 'fixed inset-0 bg-gray-600 bg-opacity-75 flex items-center justify-center z-50 transition-opacity duration-300 hidden';
+                document.body.appendChild(modal);
+            }
+
+            // Note: Description uses template literal backticks. Internal backticks must be escaped: \`${...}\`
+            modal.innerHTML = `
+                <div class="bg-white rounded-xl shadow-2xl p-8 w-11/12 max-w-lg transform transition-all scale-95 duration-300">
+                    <h3 class="text-2xl font-bold text-indigo-700 mb-6 border-b pb-3">Edit Kegiatan: ${currentData.name}</h3>
+                    <form id="edit-activity-form">
+                        <input type="hidden" name="id" value="${activityId}">
+                        <div class="mb-4">
+                            <label for="edit-name" class="block text-gray-700 font-medium mb-1">Nama Kegiatan</label>
+                            <input type="text" id="edit-name" name="name" value="${currentData.name}" required class="w-full px-3 py-2 border border-gray-300 rounded-lg">
+                        </div>
+                        <div class="mb-4">
+                            <label for="edit-supervisor" class="block text-gray-700 font-medium mb-1">Pembina</label>
+                            <input type="text" id="edit-supervisor" name="supervisor" value="${currentData.supervisor}" required class="w-full px-3 py-2 border border-gray-300 rounded-lg">
+                        </div>
+                        <div class="mb-4">
+                            <label for="edit-schedule" class="block text-gray-700 font-medium mb-1">Jadwal</label>
+                            <input type="text" id="edit-schedule" name="schedule" value="${currentData.schedule}" required class="w-full px-3 py-2 border border-gray-300 rounded-lg">
+                        </div>
+                        <div class="mb-6">
+                            <label for="edit-description" class="block text-gray-700 font-medium mb-1">Deskripsi Singkat</label>
+                            <textarea id="edit-description" name="description" rows="3" class="w-full px-3 py-2 border border-gray-300 rounded-lg">${currentData.description}</textarea>
+                        </div>
+                        <div class="flex justify-end space-x-3">
+                            <button type="button" id="edit-cancel-btn" class="px-4 py-2 text-gray-700 bg-gray-200 font-semibold rounded-lg hover:bg-gray-300 transition duration-200">
+                                Batal
+                            </button>
+                            <button type="submit" class="px-4 py-2 bg-indigo-600 text-white font-semibold rounded-lg shadow-md hover:bg-indigo-700 transition duration-200">
+                                Simpan Perubahan
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            `;
+            modal.classList.remove('hidden');
+
+            const closeModal = () => modal.classList.add('hidden');
+            document.getElementById('edit-cancel-btn').onclick = closeModal;
+            modal.onclick = (e) => { if (e.target === modal) closeModal(); };
+
+            // Handle form submission
+            document.getElementById('edit-activity-form').onsubmit = async (e) => {
+                e.preventDefault();
+                const form = e.target;
+                const newName = form.name.value;
+                const newSupervisor = form.supervisor.value;
+                const newSchedule = form.schedule.value;
+                const newDescription = form.description.value;
+                const id = form.id.value;
+
+                try {
+                    await updateDoc(getExtracurricularDoc(id), {
+                        name: newName,
+                        supervisor: newSupervisor,
+                        schedule: newSchedule,
+                        description: newDescription
+                    });
+                    closeModal();
+                    alertModal("Berhasil", `Kegiatan ${newName} berhasil diperbarui!`);
+                    
+                    // If the name changed, update all related enrollment records
+                    if (newName !== currentData.name) {
+                        const qEnrollments = query(getEnrollmentsRef(), where("activityId", "==", id));
+                        const snapshot = await getDocs(qEnrollments);
+                        const updatePromises = snapshot.docs.map(d => updateDoc(d.ref, { activityName: newName }));
+                        await Promise.all(updatePromises);
+                    }
+
+                } catch (error) {
+                    console.error("Error updating activity:", error);
+                    alertModal("Kesalahan", "Gagal memperbarui kegiatan.");
+                }
+            };
+        };
+
+        // --- UI COMPONENTS ---
+
+        const alertModal = (title, message) => {
+            // Simple custom modal implementation for a better user experience than `alert()`
+            let modal = document.getElementById('custom-modal');
+            if (!modal) {
+                modal = document.createElement('div');
+                modal.id = 'custom-modal';
+                modal.className = 'fixed inset-0 bg-gray-600 bg-opacity-75 flex items-center justify-center z-50 transition-opacity duration-300 hidden';
+                document.body.appendChild(modal);
+            }
+
+            modal.innerHTML = `
+                <div class="bg-white rounded-xl shadow-2xl p-6 w-11/12 max-w-sm transform transition-all scale-95 duration-300">
+                    <h3 class="text-xl font-bold text-indigo-700 mb-4">${title}</h3>
+                    <p class="text-gray-700 mb-6">${message}</p>
+                    <div class="flex justify-end">
+                        <button id="modal-close-btn" class="px-4 py-2 bg-indigo-500 text-white font-semibold rounded-lg shadow-md hover:bg-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2">
+                            Tutup
+                        </button>
+                    </div>
+                </div>
+            `;
+            modal.classList.remove('hidden');
+
+            const closeModal = () => modal.classList.add('hidden');
+            document.getElementById('modal-close-btn').onclick = closeModal;
+            modal.onclick = (e) => { if (e.target === modal) closeModal(); };
+        };
+        
+        // FUNGSI BARU: Modal untuk Konfirmasi (pengganti window.confirm)
+        const confirmModal = (title, message, onConfirm) => {
+            let modal = document.getElementById('confirm-modal');
+            if (!modal) {
+                modal = document.createElement('div');
+                modal.id = 'confirm-modal';
+                modal.className = 'fixed inset-0 bg-gray-600 bg-opacity-75 flex items-center justify-center z-50 transition-opacity duration-300 hidden';
+                document.body.appendChild(modal);
+            }
+
+            modal.innerHTML = `
+                <div class="bg-white rounded-xl shadow-2xl p-6 w-11/12 max-w-sm transform transition-all scale-95 duration-300">
+                    <h3 class="text-xl font-bold text-red-700 mb-4">${title}</h3>
+                    <p class="text-gray-700 mb-6">${message}</p>
+                    <div class="flex justify-end space-x-3">
+                        <button id="confirm-cancel-btn" class="px-4 py-2 text-gray-700 bg-gray-200 font-semibold rounded-lg hover:bg-gray-300 transition duration-200">
+                            Batal
+                        </button>
+                        <button id="confirm-ok-btn" class="px-4 py-2 bg-red-600 text-white font-semibold rounded-lg shadow-md hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-offset-2">
+                            Ya, Hapus!
+                        </button>
+                    </div>
+                </div>
+            `;
+            modal.classList.remove('hidden');
+
+            const closeModal = () => modal.classList.add('hidden');
+            
+            document.getElementById('confirm-cancel-btn').onclick = closeModal;
+            document.getElementById('confirm-ok-btn').onclick = () => {
+                onConfirm();
+                closeModal();
+            };
+            modal.onclick = (e) => { if (e.target === modal) closeModal(); };
+        };
+
+
+        const renderLoginView = () => `
+            <div class="w-full max-w-md bg-white p-8 rounded-xl shadow-2xl border border-gray-100 mt-12">
+                <h1 class="text-3xl font-bold text-center text-indigo-700 mb-6">Masuk Aplikasi Ekskul</h1>
+                <form id="login-form">
+                    <div class="mb-4">
+                        <label for="login-name" class="block text-gray-700 font-medium mb-1">Nama Pengguna (Opsional)</label>
+                        <input type="text" id="login-name" placeholder="Nama Anda" value="${state.userName || ''}" class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                    </div>
+                    <div class="mb-4">
+                        <label for="login-role" class="block text-gray-700 font-medium mb-1">Masuk Sebagai</label>
+                        <select id="login-role" required class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 appearance-none">
+                            <option value="">-- Pilih Peran --</option>
+                            <option value="siswa">Siswa (Password: 1212)</option>
+                            <option value="pembina">Pembina (Password: 1111)</option>
+                            <option value="admin">Admin (Password: 1111)</option>
+                        </select>
+                    </div>
+                    <div class="mb-6">
+                        <label for="login-password" class="block text-gray-700 font-medium mb-1">Kata Sandi</label>
+                        <input type="password" id="login-password" required class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                    </div>
+                    <button type="submit" class="w-full bg-indigo-600 text-white font-semibold py-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                        Masuk
+                    </button>
+                </form>
+                <p id="message" class="text-center text-sm mt-4"></p>
+            </div>
+        `;
+
+        const renderHeader = () => `
+            <header class="w-full max-w-6xl bg-white p-4 sm:p-6 rounded-xl shadow-lg flex justify-between items-center mb-6">
+                <div>
+                    <h1 class="text-2xl font-bold text-indigo-700">Ekskul Online | ${state.userRole.toUpperCase()}</h1>
+                    <p class="text-sm text-gray-600">Selamat datang, <span class="font-semibold">${state.userName}</span></p>
+                    <p class="text-xs text-gray-500">ID Pengguna: ${userId}</p>
+                </div>
+                <button id="logout-btn" class="bg-red-500 text-white font-semibold py-2 px-4 rounded-lg hover:bg-red-600 transition duration-200 text-sm shadow-md">
+                    Keluar
+                </button>
+            </header>
+        `;
+
+        const renderActivityCard = (activity) => {
+            const isStudent = state.userRole === 'siswa';
+            const isPembina = state.userRole === 'pembina';
+            const isAdmin = state.userRole === 'admin';
+            
+            const isEnrolled = isStudent && state.enrollments.some(e => e.userId === userId && e.activityId === activity.id);
+            const enrollmentCount = (state.enrollmentMap[activity.id] || []).length;
+
+            let actionButtons;
+
+            if (isStudent) {
+                const buttonContent = isEnrolled ? 'Batalkan Pendaftaran' : 'Daftar Sekarang';
+                const buttonClass = isEnrolled ? 'bg-red-500 hover:bg-red-600' : 'bg-green-500 hover:bg-green-600';
+                const buttonAction = `toggleEnrollment('${activity.id}', '${activity.name}')`;
+                actionButtons = `
+                    <button onclick="${buttonAction}" class="w-full text-white font-semibold py-2 rounded-lg transition duration-200 ${buttonClass}">
+                        ${buttonContent}
+                    </button>
+                `;
+            } else if (isAdmin) {
+                // Admin gets Edit and Delete buttons
+                // Pass activity data for editing, escaping the description content
+                const activityDataString = `{ name: '${activity.name}', supervisor: '${activity.supervisor}', schedule: '${activity.schedule}', description: \`${activity.description.replace(/`/g, '\\`')}\` }`;
+
+                actionButtons = `
+                    <div class="flex space-x-2">
+                        <button onclick="handleEditActivity('${activity.id}', ${activityDataString})" class="flex-1 bg-yellow-500 text-white font-semibold py-2 rounded-lg hover:bg-yellow-600 transition duration-200 shadow-md text-sm">
+                            Edit Jadwal & Detail
+                        </button>
+                        <button onclick="handleDeleteActivity('${activity.id}', '${activity.name}')" class="flex-1 bg-red-500 text-white font-semibold py-2 rounded-lg hover:bg-red-600 transition duration-200 shadow-md text-sm">
+                            Hapus Kegiatan
+                        </button>
+                    </div>
+                `;
+            } else if (isPembina) {
+                 // Pembina gets a dedicated Absensi/View Students button
+                 actionButtons = `
+                    <button onclick="alertModal('Status Kehadiran', 'Anda melihat daftar siswa terdaftar. Absensi harian dapat dicatat dari daftar ini secara manual atau dengan pengembangan fitur lanjutan.')" class="w-full bg-indigo-500 text-white font-semibold py-2 rounded-lg hover:bg-indigo-600 transition duration-200 shadow-md">
+                        Lihat Absensi (Daftar Siswa)
+                    </button>
+                `;
+            }
+
+
+            const enrollmentList = (state.enrollmentMap[activity.id] || [])
+                .map(e => `<li class="text-sm text-gray-600 truncate">${e.userName}</li>`)
+                .join('');
+
+            return `
+                <div class="bg-white p-6 rounded-xl shadow-lg border border-gray-200 flex flex-col justify-between">
+                    <div>
+                        <h3 class="text-2xl font-bold text-indigo-600 mb-2">${activity.name}</h3>
+                        <p class="text-sm text-gray-500 mb-3">Dibina oleh: <span class="font-semibold">${activity.supervisor}</span></p>
+                        <p class="text-gray-700 mb-4">${activity.description}</p>
+                        <p class="text-base font-medium text-indigo-700">Jadwal: ${activity.schedule}</p>
+                        <p class="text-sm text-gray-600 mt-2">Pendaftar: ${enrollmentCount} Siswa</p>
+                        ${(isPembina || isAdmin) ? `
+                            <div class="mt-4 border-t pt-3">
+                                <p class="text-md font-semibold mb-2 text-indigo-700">Daftar Siswa & Status Kehadiran (${enrollmentCount}):</p>
+                                <ul class="list-disc list-inside text-sm pl-4 max-h-24 overflow-y-auto bg-gray-50 p-2 rounded-lg">
+                                    ${enrollmentCount > 0 ? enrollmentList : '<li class="text-gray-500">Belum ada pendaftar.</li>'}
+                                </ul>
+                            </div>
+                        ` : ''}
+                    </div>
+                    <div class="mt-5">
+                        ${actionButtons}
+                    </div>
+                </div>
+            `;
+        };
+
+        const renderDashboardView = () => {
+            const isAdmin = state.userRole === 'admin';
+
+            const addActivityForm = isAdmin ? `
+                <div class="w-full max-w-6xl bg-white p-6 rounded-xl shadow-lg border border-gray-200 mb-6">
+                    <h2 class="text-xl font-bold text-indigo-700 mb-4 border-b pb-2">Tambah Kegiatan Baru</h2>
+                    <form id="add-activity-form" class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                            <label for="name" class="block text-gray-700 font-medium mb-1">Nama Kegiatan</label>
+                            <input type="text" id="name" required class="w-full px-3 py-2 border border-gray-300 rounded-lg">
+                        </div>
+                        <div>
+                            <label for="supervisor" class="block text-gray-700 font-medium mb-1">Pembina</label>
+                            <input type="text" id="supervisor" required class="w-full px-3 py-2 border border-gray-300 rounded-lg">
+                        </div>
+                        <div class="md:col-span-2">
+                            <label for="schedule" class="block text-gray-700 font-medium mb-1">Jadwal (Contoh: Senin, 16:00)</label>
+                            <input type="text" id="schedule" required class="w-full px-3 py-2 border border-gray-300 rounded-lg">
+                        </div>
+                        <div class="md:col-span-2">
+                            <label for="description" class="block text-gray-700 font-medium mb-1">Deskripsi Singkat</label>
+                            <textarea id="description" rows="2" class="w-full px-3 py-2 border border-gray-300 rounded-lg"></textarea>
+                        </div>
+                        <button type="submit" class="md:col-span-2 bg-indigo-600 text-white font-semibold py-2 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                            Tambahkan Kegiatan
+                        </button>
+                    </form>
+                </div>
+            ` : '';
+
+            const activityCards = state.activities.map(renderActivityCard).join('');
+
+            return `
+                ${renderHeader()}
+                <main class="w-full max-w-6xl">
+                    ${addActivityForm}
+                    <h2 class="text-2xl font-bold text-gray-800 mb-4 mt-6">Daftar Kegiatan Ekstrakurikuler</h2>
+                    ${state.activities.length === 0 ? `
+                        <div class="p-6 text-center bg-yellow-100 border-l-4 border-yellow-500 text-yellow-700 rounded-lg">
+                            <p class="font-bold">Belum ada kegiatan!</p>
+                            ${!isAdmin ? '<p>Silakan hubungi Admin untuk menambahkan kegiatan.</p>' : ''}
+                        </div>
+                    ` : `
+                        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 scroll-container p-2">
+                            ${activityCards}
+                        </div>
+                    `}
+                </main>
+            `;
+        };
+
+
+        // --- MAIN RENDER FUNCTION ---
+
+        const renderApp = () => {
+            const appDiv = document.getElementById('app');
+            let content = '';
+
+            if (!isAuthReady) {
+                // Keep loading screen
+                return;
+            }
+
+            // Check if we need to show the login screen
+            if (state.view === 'login') {
+                content = renderLoginView();
+            } else {
+                // Show dashboard for Siswa, Pembina, or Admin
+                content = renderDashboardView();
+            }
+
+            appDiv.innerHTML = content;
+
+            // --- ATTACH EVENT LISTENERS ---
+
+            if (state.view === 'login') {
+                document.getElementById('login-form').onsubmit = (e) => {
+                    e.preventDefault();
+                    const name = document.getElementById('login-name').value.trim() || 'Anonim';
+                    const role = document.getElementById('login-role').value;
+                    const password = document.getElementById('login-password').value;
+                    handleLogin(name, role, password);
+                };
+            } else {
+                // Dashboard view listeners
+                document.getElementById('logout-btn').onclick = handleLogout;
+
+                if (state.userRole === 'admin') {
+                    const form = document.getElementById('add-activity-form');
+                    if (form) {
+                        form.onsubmit = handleAddActivity;
+                    }
+                }
+            }
+        };
+
+        // --- APP STARTUP ---
+        initializeFirebase().then(() => {
+            // Setup initial data and subscriptions only after successful auth setup
+            setupInitialData();
+            subscribeToData();
+        });
+
+        // Expose functions to the global scope for inline onclick events
+        window.handleLogout = handleLogout;
+        window.toggleEnrollment = toggleEnrollment;
+        window.handleAddActivity = handleAddActivity;
+        window.handleDeleteActivity = handleDeleteActivity;
+        window.handleEditActivity = handleEditActivity; // New function exposed
+        window.alertModal = alertModal; // Expose modal for error/success messages
+        window.confirmModal = confirmModal; // NEW: Expose confirmation modal function
+    </script>
+
+</body>
+</html>
